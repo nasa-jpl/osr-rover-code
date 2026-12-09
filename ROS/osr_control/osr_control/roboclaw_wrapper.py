@@ -162,13 +162,18 @@ class RoboclawWrapper(Node):
     def set_drive_velocity_pid(self, pid):
         """Send velocity PID gains [p, i, d, qpps] to every drive motor channel"""
         p, i, d, qpps = pid
+        # Roboclaw.SetM1/M2VelocityPID pass the scaled gains to the serial writer as floats, which raises a
+        # TypeError in Python 3. roboclaw.py is kept as the stock library, so scale the gains to 16.16 fixed
+        # point here and send the same command (D, P, I, QPPS) directly.
+        gains = (int(d * 65536), int(p * 65536), int(i * 65536), int(qpps))
         for motor_name, properties in self.roboclaw_mapping.items():
             if properties["channel"] == "M1":
-                ok = self.rc.SetM1VelocityPID(properties["address"], p, i, d, int(qpps))
+                cmd = self.rc.Cmd.SETM1PID
             elif properties["channel"] == "M2":
-                ok = self.rc.SetM2VelocityPID(properties["address"], p, i, d, int(qpps))
+                cmd = self.rc.Cmd.SETM2PID
             else:
                 raise AttributeError("Received unknown channel '{}'. Expected M1 or M2".format(properties["channel"]))
+            ok = self.rc._write4444(properties["address"], cmd, *gains)
             if not ok:
                 self.log.warn(f"Failed to set velocity PID for {motor_name}")
         self.log.info(f"Set drive velocity PID to p={p}, i={i}, d={d}, qpps={int(qpps)}")
