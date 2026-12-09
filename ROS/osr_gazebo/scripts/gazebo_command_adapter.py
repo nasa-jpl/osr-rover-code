@@ -11,9 +11,13 @@ Wheel speeds are ramped toward the commanded value at a limited acceleration,
 like the RoboClaws do on the real rover (drive_acceleration_factor). Without
 the ramp, the velocity controller changes wheel speed in a single physics step
 and the rover pitches and hops when it stops or reverses.
+
+Like roboclaw_wrapper on the real rover, the wheels ramp down to a stop when no
+drive command has arrived for velocity_timeout seconds.
 """
 
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 
 from std_msgs.msg import Float64MultiArray
@@ -46,10 +50,14 @@ class GazeboCommandAdapter(Node):
         # 0 disables the ramp (commands pass straight through).
         self.declare_parameter('wheel_acceleration', 18.0)
         self.declare_parameter('ramp_rate', 50.0)  # Hz
+        # Stop the wheels if no drive command arrives for this long [s], like
+        # velocity_timeout in osr_bringup/config/roboclaw_params.yaml
+        self.declare_parameter('velocity_timeout', 2.0)
 
         n = len(self.WHEEL_JOINT_ORDER)
         self.wheel_target = [0.0] * n
         self.wheel_current = [0.0] * n
+        self.time_last_cmd = None
 
         self.wheel_pub = self.create_publisher(
             Float64MultiArray, '/wheel_controller/commands', 1)
@@ -68,6 +76,7 @@ class GazeboCommandAdapter(Node):
     def drive_cb(self, msg: CommandDrive):
         # Undo hardware right-side sign convention for Gazebo joint axes
         # Only store the target here; ramp_cb moves the wheels toward it
+        self.time_last_cmd = self.get_clock().now()
         self.wheel_target = [
             -msg.right_middle_vel,
             msg.left_middle_vel,
@@ -79,6 +88,12 @@ class GazeboCommandAdapter(Node):
 
     def ramp_cb(self):
         """Step each wheel speed toward its target by at most accel * dt."""
+        timeout = self.get_parameter('velocity_timeout').get_parameter_value().double_value
+        if (self.time_last_cmd is not None
+                and self.get_clock().now() - self.time_last_cmd
+                > Duration(seconds=timeout)):
+            self.wheel_target = [0.0] * len(self.wheel_target)
+            self.time_last_cmd = None
         accel = self.get_parameter('wheel_acceleration').get_parameter_value().double_value
         if accel <= 0.0:
             self.wheel_current = list(self.wheel_target)

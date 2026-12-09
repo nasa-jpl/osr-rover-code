@@ -17,7 +17,7 @@ Visualization and simulation for the OSR in **Gazebo Harmonic** (`ros_gz`, `gz_r
 Simulation does not reimplement rocker-bogie math. Instead:
 
 1. `osr_control/rover` consumes `/cmd_vel` (or `/cmd_vel_intuitive`) and publishes `/cmd_drive` + `/cmd_corner` using shared `osr_control.kinematics` and dimensions from `osr_bringup/config/osr_params.yaml`
-2. `gazebo_command_adapter.py` bridges those commands to the `wheel_controller` and `servo_controller` (ros2_control), fixing the sign conventions that differ between the hardware and the model, and ramping wheel speeds at a limited acceleration like the RoboClaws do (`wheel_acceleration`, default 18 rad/s²; 0 disables)
+2. `gazebo_command_adapter.py` bridges those commands to the `wheel_controller` and `servo_controller` (ros2_control), fixing the sign conventions that differ between the hardware and the model, and ramping wheel speeds at a limited acceleration like the RoboClaws do (`wheel_acceleration`, default 18 rad/s²; 0 disables). Like the RoboClaw driver, it ramps the wheels to a stop when no drive command has arrived for `velocity_timeout` seconds (default 2.0)
 
 Changing `d1`–`d4` in `osr_params.yaml` therefore affects hardware and simulation the same way. In simulation, `wheel_radius` is overridden to 0.082 m to match the simulated wheel (see [Known differences](#known-differences)).
 
