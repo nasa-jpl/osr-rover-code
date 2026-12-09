@@ -9,7 +9,7 @@ from rcl_interfaces.msg import SetParametersResult
 from osr_control.roboclaw import Roboclaw
 
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from sensor_msgs.msg import BatteryState, JointState
+from sensor_msgs.msg import JointState
 from osr_interfaces.msg import CommandDrive, Status
 
 
@@ -28,9 +28,8 @@ class RoboclawWrapper(Node):
         self.current_enc_vals = None
         self.drive_cmd_buffer = None
         self.drive_velocity_pid = None
-        # whether the last slow_update reads got a reply, for /diagnostics and /battery_state
-        self.error_read_ok = [False] * 3
-        self.battery_read_ok = False
+        # per controller, whether the last slow_update reads got a reply, for /diagnostics
+        self.read_ok = {"error": [False] * 3, "temp": [False] * 3, "current": [False] * 3}
 
         self.add_on_set_parameters_callback(self.parameters_callback)
         self.declare_parameters(
@@ -133,10 +132,9 @@ class RoboclawWrapper(Node):
         self.drive_cmd_sub = self.create_subscription(CommandDrive, "/cmd_drive", self.drive_cmd_cb, 1)
         self.enc_pub = self.create_publisher(JointState, "/drive_state", 1)
         self.status_pub = self.create_publisher(Status, "/status", 1)
-        # same information as /status in standard message types, for tools like
+        # motor controller status from /status in the standard diagnostics message, for tools like
         # rqt_robot_monitor and diagnostic_aggregator
         self.diagnostics_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 1)
-        self.battery_pub = self.create_publisher(BatteryState, "/battery_state", 1)
 
         self.status = Status()
         fast_loop_rate = 0.125  # seconds
@@ -233,24 +231,22 @@ class RoboclawWrapper(Node):
         self.status_pub.publish(self.status)
 
         stamp = self.get_clock().now().to_msg()
-        diagnostics = self.build_diagnostics(self.status, self.error_read_ok)
+        diagnostics = self.build_diagnostics(self.status, self.read_ok)
         diagnostics.header.stamp = stamp
         self.diagnostics_pub.publish(diagnostics)
-        battery = self.build_battery_state(self.status.battery, self.battery_read_ok)
-        battery.header.stamp = stamp
-        self.battery_pub.publish(battery)
 
     def build_diagnostics(self, status, read_ok):
         """Turn a Status message into one DiagnosticStatus per motor controller
 
-        :param read_ok: per controller, whether it replied to the error read
+        :param read_ok: dict of "error", "temp" and "current" lists saying, per controller, whether that read
+            got a reply. Values from failed reads are reported as unknown instead of 0.
         """
         diagnostics = DiagnosticArray()
         for i, address in enumerate(self.address):
             diag = DiagnosticStatus()
             diag.name = f"roboclaw_wrapper: RoboClaw {address}"
             diag.hardware_id = str(address)
-            if not read_ok[i]:
+            if not read_ok["error"][i]:
                 # a controller that doesn't reply reads as error code 0, so don't report it as OK
                 diag.level = DiagnosticStatus.ERROR
                 diag.message = "No reply from motor controller"
@@ -265,30 +261,15 @@ class RoboclawWrapper(Node):
             else:
                 diag.level = DiagnosticStatus.OK
             diag.message = err_string.strip().replace("\n", ", ") if err_int else "OK"
+            temp_ok, current_ok = read_ok["temp"][i], read_ok["current"][i]
             diag.values = [
                 KeyValue(key="Error code", value=hex(err_int)),
-                KeyValue(key="Temperature (C)", value=f"{status.temp[i]:.1f}"),
-                KeyValue(key="M1 current (A)", value=f"{status.current[2*i]:.2f}"),
-                KeyValue(key="M2 current (A)", value=f"{status.current[2*i + 1]:.2f}"),
+                KeyValue(key="Temperature (C)", value=f"{status.temp[i]:.1f}" if temp_ok else "unknown"),
+                KeyValue(key="M1 current (A)", value=f"{status.current[2*i]:.2f}" if current_ok else "unknown"),
+                KeyValue(key="M2 current (A)", value=f"{status.current[2*i + 1]:.2f}" if current_ok else "unknown"),
             ]
             diagnostics.status.append(diag)
         return diagnostics
-
-    def build_battery_state(self, voltage, read_ok):
-        """BatteryState with the main battery voltage; other fields are not measured
-
-        :param read_ok: whether the voltage read got a reply. If not, the voltage is unknown (NaN), not 0 V
-        """
-        battery = BatteryState()
-        battery.voltage = float(voltage) if read_ok else float('nan')
-        battery.present = True
-        battery.current = float('nan')
-        battery.charge = float('nan')
-        battery.capacity = float('nan')
-        battery.design_capacity = float('nan')
-        battery.percentage = float('nan')
-        battery.temperature = float('nan')
-        return battery
 
     def establish_roboclaw_connections(self):
         """
@@ -522,16 +503,16 @@ class RoboclawWrapper(Node):
     def read_battery(self):
         """Read battery voltage from one of the roboclaws as a proxy for all roboclaws"""
         # roboclaw reports value in 10ths of a Volt
-        ok, voltage = self.rc.ReadMainBatteryVoltage(self.address[0])
-        self.battery_read_ok = bool(ok)
-        return voltage / 10.0
+        return self.rc.ReadMainBatteryVoltage(self.address[0])[1] / 10.0
 
     def read_temperatures(self):
         temp = [None] * 3
         for i in range(3):
+            ok, temp_raw = self.rc.ReadTemp(self.address[i])
+            self.read_ok["temp"][i] = bool(ok)
             # reported by roboclaw in 10ths of a Celsius
-            temp[i] = self.rc.ReadTemp(self.address[i])[1] / 10.0
-        
+            temp[i] = temp_raw / 10.0
+
         return temp
 
     def read_currents(self):
@@ -541,7 +522,8 @@ class RoboclawWrapper(Node):
             # reported by roboclaw in 10ths of an Ampere
             currents[2*i] = currs[1] / 100.0
             currents[(2*i) + 1] = currs[2] / 100.0
-        
+            self.read_ok["current"][i] = bool(currs[0])
+
         return currents
 
     def stop_motors(self):
@@ -553,10 +535,9 @@ class RoboclawWrapper(Node):
     def read_errors(self):
         """Checks error status of each motor controller, returns 0 if no errors reported"""
         err = ['0'] * 3
-        self.error_read_ok = [False] * 3
         for i in range(len(self.address)):
             ok, err_int = self.rc.ReadError(self.address[i])
-            self.error_read_ok[i] = bool(ok)
+            self.read_ok["error"][i] = bool(ok)
 
             if err_int != 0:
                 # convert to hexadecimal and then to string for easy decoding
