@@ -27,6 +27,9 @@ class RoboclawWrapper(Node):
         self.address = []
         self.current_enc_vals = None
         self.drive_cmd_buffer = None
+        # whether the last slow_update reads got a reply, for /diagnostics and /battery_state
+        self.error_read_ok = [False] * 3
+        self.battery_read_ok = False
 
         self.add_on_set_parameters_callback(self.parameters_callback)
         self.declare_parameters(
@@ -196,22 +199,31 @@ class RoboclawWrapper(Node):
         self.status_pub.publish(self.status)
 
         stamp = self.get_clock().now().to_msg()
-        diagnostics = self.build_diagnostics(self.status)
+        diagnostics = self.build_diagnostics(self.status, self.error_read_ok)
         diagnostics.header.stamp = stamp
         self.diagnostics_pub.publish(diagnostics)
-        battery = self.build_battery_state(self.status.battery)
+        battery = self.build_battery_state(self.status.battery, self.battery_read_ok)
         battery.header.stamp = stamp
         self.battery_pub.publish(battery)
 
-    def build_diagnostics(self, status):
-        """Turn a Status message into one DiagnosticStatus per motor controller"""
+    def build_diagnostics(self, status, read_ok):
+        """Turn a Status message into one DiagnosticStatus per motor controller
+
+        :param read_ok: per controller, whether it replied to the error read
+        """
         diagnostics = DiagnosticArray()
         for i, address in enumerate(self.address):
-            err_int = int(status.error_status[i], 16)
-            err_string, has_error = self.decode_error(err_int)
             diag = DiagnosticStatus()
             diag.name = f"roboclaw_wrapper: RoboClaw {address}"
             diag.hardware_id = str(address)
+            if not read_ok[i]:
+                # a controller that doesn't reply reads as error code 0, so don't report it as OK
+                diag.level = DiagnosticStatus.ERROR
+                diag.message = "No reply from motor controller"
+                diagnostics.status.append(diag)
+                continue
+            err_int = int(status.error_status[i], 16)
+            err_string, has_error = self.decode_error(err_int)
             if has_error:
                 diag.level = DiagnosticStatus.ERROR
             elif err_int != 0:
@@ -228,10 +240,13 @@ class RoboclawWrapper(Node):
             diagnostics.status.append(diag)
         return diagnostics
 
-    def build_battery_state(self, voltage):
-        """BatteryState with the main battery voltage; other fields are not measured"""
+    def build_battery_state(self, voltage, read_ok):
+        """BatteryState with the main battery voltage; other fields are not measured
+
+        :param read_ok: whether the voltage read got a reply. If not, the voltage is unknown (NaN), not 0 V
+        """
         battery = BatteryState()
-        battery.voltage = float(voltage)
+        battery.voltage = float(voltage) if read_ok else float('nan')
         battery.present = True
         battery.current = float('nan')
         battery.charge = float('nan')
@@ -473,7 +488,9 @@ class RoboclawWrapper(Node):
     def read_battery(self):
         """Read battery voltage from one of the roboclaws as a proxy for all roboclaws"""
         # roboclaw reports value in 10ths of a Volt
-        return self.rc.ReadMainBatteryVoltage(self.address[0])[1] / 10.0
+        ok, voltage = self.rc.ReadMainBatteryVoltage(self.address[0])
+        self.battery_read_ok = bool(ok)
+        return voltage / 10.0
 
     def read_temperatures(self):
         temp = [None] * 3
@@ -502,8 +519,10 @@ class RoboclawWrapper(Node):
     def read_errors(self):
         """Checks error status of each motor controller, returns 0 if no errors reported"""
         err = ['0'] * 3
+        self.error_read_ok = [False] * 3
         for i in range(len(self.address)):
-            err_int = self.rc.ReadError(self.address[i])[1]
+            ok, err_int = self.rc.ReadError(self.address[i])
+            self.error_read_ok[i] = bool(ok)
 
             if err_int != 0:
                 # convert to hexadecimal and then to string for easy decoding
