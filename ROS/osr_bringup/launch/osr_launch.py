@@ -41,6 +41,9 @@ def generate_launch_description():
     ld.add_action(
         DeclareLaunchArgument('enable_odometry', default_value='false')
     )
+    ld.add_action(
+        DeclareLaunchArgument('publish_transform', default_value='false')
+    )
 
     pca_9685_interface_node = Node(
         package='osr_control',
