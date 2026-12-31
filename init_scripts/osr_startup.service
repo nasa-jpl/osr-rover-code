@@ -5,7 +5,7 @@ After=network.target
 [Service]
 User=ubuntu
 Group=ubuntu
-WorkingDirectory=/usr/local/bin
+WorkingDirectory=~
 ExecStart=/usr/local/bin/launch_osr.sh
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
